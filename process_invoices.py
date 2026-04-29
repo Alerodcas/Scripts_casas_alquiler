@@ -208,6 +208,8 @@ class InvoiceProcessor:
                     if img_idx >= len(images):
                         break
 
+                    if images[img_idx] is None:
+                        continue
                     img = images[img_idx].copy()
                     if img.mode != 'RGB':
                         img = img.convert('RGB')
@@ -349,12 +351,36 @@ class InvoiceProcessor:
 
         logger.info(f"Processing complete: {successful} successful, {failed} failed")
 
-        # Build final image list applying copies from config
-        final_images = []
-        for img, nise in zip(self.cropped_images, self.nise_numbers):
-            copies = self.config.get(nise, {}).get('copies', 1) if self.config else 1
-            for _ in range(copies):
-                final_images.append(img)
+        # Build final image list: interleave first-half casas (top) with second-half casas (bottom)
+        if self.config:
+            nise_to_img = {
+                nise: img
+                for img, nise in zip(self.cropped_images, self.nise_numbers)
+                if nise not in ('NOT_FOUND', 'ERROR')
+            }
+
+            config_keys = list(self.config.keys())
+            split_idx = len(config_keys) // 2  # first half → top slots, second half → bottom slots
+
+            top_images = []
+            bottom_images = []
+            for i, nise in enumerate(config_keys):
+                if nise not in nise_to_img:
+                    continue
+                img = nise_to_img[nise]
+                copies = self.config[nise].get('copies', 1)
+                target = top_images if i < split_idx else bottom_images
+                for _ in range(copies):
+                    target.append(img)
+
+            # Pair top and bottom into a flat list; None fills an empty slot
+            max_len = max(len(top_images), len(bottom_images)) if (top_images or bottom_images) else 0
+            final_images = []
+            for i in range(max_len):
+                final_images.append(top_images[i] if i < len(top_images) else None)
+                final_images.append(bottom_images[i] if i < len(bottom_images) else None)
+        else:
+            final_images = list(self.cropped_images)
 
         # Create output files
         pdf_output   = self.create_output_pdf(final_images)
