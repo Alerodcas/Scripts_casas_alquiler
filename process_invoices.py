@@ -18,6 +18,8 @@ import pdfplumber
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 
+from factura_luz import leer_factura
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -48,6 +50,7 @@ class InvoiceProcessor:
 
         self.cropped_images = []
         self.nise_numbers = []
+        self.facturas = {}   # (nise, anio, mes) -> datos de la factura (monto, mes al cobro…)
 
         # Load NISE config (name + copies per NISE)
         self.config = {}
@@ -262,7 +265,12 @@ class InvoiceProcessor:
             center       = Alignment(horizontal='center', vertical='center')
 
             # Header
-            for col, title in enumerate(['Casa / Nombre', 'NISE', 'Estado'], start=1):
+            # Último monto leído por NISE (para mostrarlo en el Excel)
+            monto_por_nise = {}
+            for (n, a, m), d in sorted(self.facturas.items(), key=lambda kv: (kv[0][1] or 0, kv[0][2])):
+                monto_por_nise[n] = (d['monto'], d.get('mes_cobro') or '')
+
+            for col, title in enumerate(['Casa / Nombre', 'NISE', 'Estado', 'Monto', 'Mes al cobro'], start=1):
                 cell = ws.cell(row=1, column=col, value=title)
                 cell.fill = header_fill
                 cell.font = header_font
@@ -284,11 +292,13 @@ class InvoiceProcessor:
                         fill = missing_fill
                         font = missing_font
 
-                    for col, val in enumerate([name, nise, status], start=1):
+                    monto, mes = monto_por_nise.get(nise, (None, ''))
+                    for col, val in enumerate([name, nise, status, monto, mes], start=1):
                         cell = ws.cell(row=row, column=col, value=val)
                         cell.fill = fill
                         cell.font = font
                         cell.alignment = center
+                    ws.cell(row=row, column=4).number_format = '#,##0.00'
                     row += 1
 
                 # NISEs found in PDFs but absent from config — include with a warning color
@@ -313,6 +323,8 @@ class InvoiceProcessor:
             ws.column_dimensions['A'].width = 22
             ws.column_dimensions['B'].width = 14
             ws.column_dimensions['C'].width = 14
+            ws.column_dimensions['D'].width = 14
+            ws.column_dimensions['E'].width = 14
 
             workbook.save(str(output_path))
             logger.info(f"Excel file created successfully: {output_path}")
@@ -322,6 +334,29 @@ class InvoiceProcessor:
             logger.error(f"Error creating Excel: {e}")
             raise
     
+    def create_facturas_json(self) -> str:
+        """
+        Guarda facturas_luz.json en la carpeta de salida: NISE, monto, mes al cobro y año.
+        Lo usa enviar_luz_sheets.py para poner la luz en el Google Sheets.
+        """
+        output_path = self.output_folder / "facturas_luz.json"
+        facturas = []
+        for (nise, anio, mes), d in sorted(self.facturas.items(), key=lambda kv: (kv[0][1] or 0, kv[0][2], kv[0][0])):
+            facturas.append({
+                "nise": nise,
+                "monto": d["monto"],
+                "mes_cobro": d.get("mes_cobro"),
+                "mes_num": mes,
+                "anio": anio,
+                "fecha_emitida": d.get("fecha_emitida"),
+                "archivo": Path(d.get("archivo", "")).name,
+                "casa_config": self.config.get(nise, {}).get("name", "") if self.config else "",
+            })
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump({"facturas": facturas}, f, ensure_ascii=False, indent=2)
+        logger.info(f"Facturas de luz guardadas: {output_path} ({len(facturas)})")
+        return str(output_path)
+
     def process_all(self, pdf_files: List[str]) -> Tuple[str, str, List[dict]]:
         """
         Process all PDF files and create output files.
@@ -339,6 +374,16 @@ class InvoiceProcessor:
         seen_nises = set()
 
         for pdf_file in pdf_files:
+            # Datos de cobro (monto, mes) de TODAS las facturas, aunque se repita el NISE
+            try:
+                datos = leer_factura(pdf_file)
+                if datos.get('nise') and datos.get('monto') is not None and datos.get('mes_num'):
+                    self.facturas[(datos['nise'], datos['anio'], datos['mes_num'])] = datos
+                else:
+                    logger.warning(f"No se pudo leer monto/mes de {pdf_file}: {datos}")
+            except Exception as e:
+                logger.warning(f"No se pudo leer monto/mes de {pdf_file}: {e}")
+
             nise = self.extract_nise_number(pdf_file)
             if nise in seen_nises:
                 logger.info(f"Skipping duplicate NISE {nise}: {pdf_file}")
@@ -385,6 +430,7 @@ class InvoiceProcessor:
         # Create output files
         pdf_output   = self.create_output_pdf(final_images)
         excel_output = self.create_output_excel()
+        self.facturas_output = self.create_facturas_json()
 
         # Create summary (reflects actual copies in PDF)
         summary = [
@@ -442,6 +488,7 @@ def main():
             "success": True,
             "pdf_output": pdf_output,
             "excel_output": excel_output,
+            "facturas_luz": getattr(processor, "facturas_output", None),
             "summary": summary,
             "total_processed": len(summary)
         }
